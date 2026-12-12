@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -9,18 +10,194 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const HELPER_BIN = path.join(PROJECT_ROOT, "bin", "mac-cua-helper");
 const HELPER_SRC = path.join(PROJECT_ROOT, "native", "MacCUAHelper.swift");
+export const DEFAULT_MAC_BRIDGE_SOCK_DIR =
+  process.env.AG_MAC_BRIDGE_SOCK_DIR || "/tmp/antigravity-mac-bridge";
+
+const BROWSER_BUNDLE_HINTS = [
+  "com.brave.browser",
+  "com.google.chrome",
+  "com.microsoft.edgemac",
+  "company.thebrowser.browser",
+  "com.vivaldi.vivaldi",
+  "com.operasoftware.opera",
+  "org.chromium.chromium",
+  "com.apple.safari",
+];
+
+const BROWSER_COMM_RE =
+  /(?:^|\/)(?:Brave Browser|Google Chrome|Chromium|Microsoft Edge|Arc|Vivaldi|Opera|Safari)(?:\s|$|\/)/i;
 
 let primaryHelperActive = false;
 let tempHelperSeq = 0;
+let bridgeInstanceSeq = 0;
+let cachedIsBrowserProcess = null;
+
+/**
+ * Detect whether this process is descended from a consumer web browser
+ * (e.g. Brave/Chrome Native Messaging -> agy acp -> computer-use MCP).
+ * On macOS Sequoia+, browser-descended processes face Gatekeeper SIGKILL
+ * on ad-hoc Mach-O helpers and inherit the browser's TCC identity rather
+ * than Antigravity.app's Accessibility / Screen Recording permissions.
+ */
+export function isBrowserSpawnedProcess(env = process.env, { skipCache = false } = {}) {
+  if (!skipCache && env === process.env && cachedIsBrowserProcess !== null) {
+    return cachedIsBrowserProcess;
+  }
+  const bundleId = String(env?.__CFBundleIdentifier || "").toLowerCase();
+  const xpcSvc = String(env?.XPC_SERVICE_NAME || "").toLowerCase();
+  let detected = BROWSER_BUNDLE_HINTS.some(
+    (hint) => bundleId.includes(hint) || xpcSvc.includes(hint),
+  );
+
+  if (!detected && env === process.env && process.platform === "darwin") {
+    try {
+      let curPid = process.ppid;
+      for (let depth = 0; depth < 6 && curPid > 1; depth++) {
+        const res = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(curPid)], {
+          encoding: "utf8",
+          timeout: 800,
+        });
+        if (res.status !== 0 || !res.stdout) break;
+        const line = res.stdout.trim();
+        const m = /^(\d+)\s+(.+)$/.exec(line);
+        if (!m) break;
+        const nextPpid = Number(m[1]);
+        const comm = m[2];
+        if (BROWSER_COMM_RE.test(comm)) {
+          detected = true;
+          break;
+        }
+        if (!Number.isFinite(nextPpid) || nextPpid <= 1 || nextPpid === curPid) break;
+        curPid = nextPpid;
+      }
+    } catch {
+      // Ignore ps lookup failures
+    }
+  }
+
+  if (!skipCache && env === process.env) {
+    cachedIsBrowserProcess = detected;
+  }
+  return detected;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function ensurePrivateSockDir(sockDir) {
+  let stat = null;
+  try {
+    stat = fs.lstatSync(sockDir);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (stat) {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Unsafe MacBridge socket directory (not a real directory): ${sockDir}`);
+    }
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      throw new Error(`Unsafe MacBridge socket directory owner mismatch: ${sockDir}`);
+    }
+    try {
+      fs.chmodSync(sockDir, 0o700);
+    } catch {}
+    return;
+  }
+  fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(sockDir, 0o700);
+  } catch {}
+}
+
+function listCandidateBridgeSockets(sockDir, selfSockPath = null) {
+  if (!sockDir) return [];
+  let stat;
+  try {
+    stat = fs.lstatSync(sockDir);
+  } catch {
+    return [];
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return [];
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return [];
+
+  let entries;
+  try {
+    entries = fs.readdirSync(sockDir);
+  } catch {
+    return [];
+  }
+
+  const out = [];
+  for (const name of entries) {
+    const m = /^bridge-(\d+)(?:-\d+)?\.sock$/.exec(name);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const fullPath = path.join(sockDir, name);
+    if (selfSockPath && fullPath === selfSockPath) continue;
+    let fstat;
+    try {
+      fstat = fs.lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!fstat.isSocket()) continue;
+    if (typeof process.getuid === "function" && fstat.uid !== process.getuid()) continue;
+    if (!isPidAlive(pid)) {
+      try {
+        fs.unlinkSync(fullPath);
+      } catch {}
+      continue;
+    }
+    out.push({ path: fullPath, pid, mtimeMs: fstat.mtimeMs });
+  }
+  // Prefer oldest surviving primary daemon (e.g. Antigravity Desktop) first
+  out.sort((a, b) => a.mtimeMs - b.mtimeMs || a.pid - b.pid);
+  return out;
+}
+
+export function formatHelperExitError({
+  code = null,
+  signal = null,
+  stderr = "",
+  isBrowserHost = false,
+} = {}) {
+  const trimmedErr = String(stderr || "").trim();
+  const stderrNote = trimmedErr ? ` — stderr: ${trimmedErr.slice(-400)}` : "";
+  if (signal === "SIGKILL" && isBrowserHost) {
+    return new Error(
+      `MacCUAHelper was terminated by macOS Gatekeeper (signal=SIGKILL) when launched from a browser process. Open Antigravity Desktop (or reload MCP servers in Antigravity) so the Chrome/Brave Side Panel can route macOS desktop tools through Antigravity's trusted helper bridge.${stderrNote}`,
+    );
+  }
+  if (signal) {
+    return new Error(`MacCUAHelper exited unexpectedly (signal=${signal}${stderrNote})`);
+  }
+  return new Error(`MacCUAHelper exited unexpectedly (code=${code}${stderrNote})`);
+}
 
 /**
  * macOS `replayd` keys ScreenCaptureKit clients by `executablePath` when a CLI
  * helper has no bundle ID, causing concurrent `mac-cua-helper` processes (e.g.
  * an active IDE MCP server + a test run) to invalidate each other's XPC
  * connections. When another instance is already running, spawn an ephemeral
- * copy with a unique executable path so neither disrupts the other.
+ * copy with a unique executable path so neither disrupts the other — EXCEPT
+ * inside browser-descended processes, where writing a fresh Mach-O binary
+ * stamps browser provenance and triggers macOS Gatekeeper SIGKILL.
  */
-function acquireSpawnBinary() {
+function acquireSpawnBinary({ allowTempCopy = true } = {}) {
+  if (!allowTempCopy) {
+    return {
+      execPath: HELPER_BIN,
+      isTempCopy: false,
+      release: null,
+    };
+  }
   const existing = primaryHelperActive
     ? true
     : spawnSync("pgrep", ["-x", "mac-cua-helper"], { timeout: 1500 }).status === 0;
@@ -28,6 +205,7 @@ function acquireSpawnBinary() {
     primaryHelperActive = true;
     return {
       execPath: HELPER_BIN,
+      isTempCopy: false,
       release: () => {
         primaryHelperActive = false;
       },
@@ -53,29 +231,362 @@ function acquireSpawnBinary() {
       }
     };
     process.once("exit", cleanup);
-    return { execPath: tempBin, release: cleanup };
+    return { execPath: tempBin, isTempCopy: true, release: cleanup };
   } catch {
-    return { execPath: HELPER_BIN, release: null };
+    return { execPath: HELPER_BIN, isTempCopy: false, release: null };
   }
 }
 
 export class MacBridge {
   /**
-   * @param {{ diffTracker: import("./diff.mjs").AXDiffTracker }} opts
+   * @param {{
+   *   diffTracker: import("./diff.mjs").AXDiffTracker,
+   *   socketDir?: string | null,
+   *   enableBridgeServer?: boolean,
+   *   allowRemoteBridge?: boolean,
+   *   isBrowserHost?: boolean,
+   *   localRequestHandler?: (method: string, params: Record<string, any>, timeoutMs: number) => Promise<any>,
+   * }} opts
    */
-  constructor({ diffTracker }) {
+  constructor({
+    diffTracker,
+    socketDir = DEFAULT_MAC_BRIDGE_SOCK_DIR,
+    enableBridgeServer = false,
+    allowRemoteBridge = true,
+    isBrowserHost = isBrowserSpawnedProcess(),
+    localRequestHandler = null,
+  }) {
     this.diffTracker = diffTracker;
+    this.instanceId = `${process.pid}-${++bridgeInstanceSeq}`;
+    this.socketDir = socketDir || null;
+    this.isBrowserHost = Boolean(isBrowserHost);
+    this.allowRemoteBridge = Boolean(allowRemoteBridge && this.socketDir);
+    this.localRequestHandler = typeof localRequestHandler === "function" ? localRequestHandler : null;
+    this.disableTempCopy = this.isBrowserHost;
     /** @type {import("node:child_process").ChildProcessWithoutNullStreams | null} */
     this.proc = null;
+    this.procIsTempCopy = false;
+    this.procCompletedCount = 0;
     this.nextId = 1;
     /** @type {Map<number, { resolve: Function, reject: Function, timer: NodeJS.Timeout }>} */
     this.pending = new Map();
     /** @type {Promise<void>} */
     this.pasteMutex = Promise.resolve();
+
+    // Shared local Unix socket bridge (server for trusted non-browser hosts; client for peers/Side Panel)
+    /** @type {import("node:net").Server | null} */
+    this.bridgeServer = null;
+    this.bridgeSockPath = null;
+    /** @type {Promise<string | null> | null} */
+    this.bridgeReadyPromise = null;
+    /** @type {Set<import("node:net").Socket>} */
+    this.bridgeServerClients = new Set();
+    this._bridgeCleanupFn = null;
+
+    /** @type {{ socket: import("node:net").Socket, sockPath: string, peerPid: number, pending: Map<number, { resolve: Function, reject: Function, timer: NodeJS.Timeout }>, nextId: number } | null} */
+    this.remoteConn = null;
+    /** @type {Promise<any> | null} */
+    this._connectRemotePromise = null;
+
+    if (enableBridgeServer && !this.isBrowserHost && this.socketDir && process.env.AG_MAC_BRIDGE_DISABLE_SERVER !== "1") {
+      this.startBridgeServer();
+    }
+  }
+
+  startBridgeServer() {
+    if (this.bridgeServer || !this.socketDir) return this.bridgeSockPath;
+    try {
+      ensurePrivateSockDir(this.socketDir);
+      // Opportunistically prune dead sockets before binding
+      listCandidateBridgeSockets(this.socketDir);
+      const sockPath = path.join(this.socketDir, `bridge-${this.instanceId}.sock`);
+      try {
+        fs.unlinkSync(sockPath);
+      } catch {}
+
+      const server = net.createServer((clientSock) => {
+        this.bridgeServerClients.add(clientSock);
+        const rl = readline.createInterface({ input: clientSock, crlfDelay: Infinity });
+        rl.on("line", (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let msg;
+          try {
+            msg = JSON.parse(trimmed);
+          } catch {
+            return;
+          }
+          const reqId = msg?.id;
+          const method = String(msg?.method || "");
+          const params = msg?.params && typeof msg.params === "object" ? msg.params : {};
+          const timeoutMs = Number.isFinite(Number(msg?.timeoutMs)) ? Math.max(1000, Number(msg.timeoutMs)) : 15000;
+
+          const sendReply = (payload) => {
+            if (clientSock.destroyed || !clientSock.writable) return;
+            try {
+              clientSock.write(JSON.stringify(payload) + "\n");
+            } catch {}
+          };
+
+          if (method === "__bridge_hello") {
+            sendReply({
+              id: reqId,
+              ok: true,
+              result: {
+                pid: process.pid,
+                instanceId: this.instanceId,
+                helperPath: HELPER_BIN,
+                isBrowserHost: this.isBrowserHost,
+                helperRunning: Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null),
+              },
+            });
+            return;
+          }
+
+          const runLocal = () => this.requestLocal(method, params, timeoutMs);
+          const execPromise =
+            method === "perform_action" && String(params?.action ?? "").toLowerCase() === "paste"
+              ? (() => {
+                  const run = this.pasteMutex.then(runLocal, runLocal);
+                  this.pasteMutex = run.then(
+                    () => {},
+                    () => {},
+                  );
+                  return run;
+                })()
+              : runLocal();
+
+          execPromise.then(
+            (result) => sendReply({ id: reqId, ok: true, result }),
+            (err) => sendReply({ id: reqId, ok: false, error: err?.message || String(err) }),
+          );
+        });
+        const cleanupClient = () => {
+          this.bridgeServerClients.delete(clientSock);
+          try {
+            rl.close();
+          } catch {}
+        };
+        clientSock.on("close", cleanupClient);
+        clientSock.on("error", cleanupClient);
+      });
+
+      let resolveReady;
+      this.bridgeReadyPromise = new Promise((r) => {
+        resolveReady = r;
+      });
+
+      server.on("error", () => {
+        // Non-fatal: bridge server is an optimization/multiplexer; local calls still work
+        if (this.bridgeServer === server) {
+          this.bridgeServer = null;
+          this.bridgeSockPath = null;
+        }
+        resolveReady?.(null);
+      });
+
+      server.listen(sockPath, () => {
+        try {
+          fs.chmodSync(sockPath, 0o600);
+        } catch {}
+        resolveReady?.(sockPath);
+      });
+      server.unref();
+
+      const cleanupOnExit = () => {
+        try {
+          if (this.bridgeSockPath) fs.unlinkSync(this.bridgeSockPath);
+        } catch {}
+      };
+      this._bridgeCleanupFn = cleanupOnExit;
+      process.once("exit", cleanupOnExit);
+
+      this.bridgeServer = server;
+      this.bridgeSockPath = sockPath;
+      return sockPath;
+    } catch {
+      return null;
+    }
+  }
+
+  async probeRemoteSocket(sockPath, timeoutMs = 800) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const sock = net.createConnection(sockPath);
+      const rl = readline.createInterface({ input: sock, crlfDelay: Infinity });
+      const fail = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          rl.close();
+        } catch {}
+        try {
+          sock.destroy();
+        } catch {}
+        resolve(null);
+      };
+      const timer = setTimeout(fail, timeoutMs);
+
+      sock.on("error", fail);
+      sock.on("close", fail);
+
+      sock.on("connect", () => {
+        try {
+          sock.write(JSON.stringify({ id: 0, method: "__bridge_hello", params: {} }) + "\n");
+        } catch {
+          fail();
+        }
+      });
+
+      rl.once("line", (line) => {
+        if (settled) return;
+        let msg;
+        try {
+          msg = JSON.parse(line.trim());
+        } catch {
+          fail();
+          return;
+        }
+        const info = msg?.ok ? msg.result : null;
+        if (!info || info.isBrowserHost || info.helperPath !== HELPER_BIN || info.instanceId === this.instanceId) {
+          fail();
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        sock.removeListener("error", fail);
+        sock.removeListener("close", fail);
+        sock.unref();
+        resolve({ sock, rl, sockPath, info });
+      });
+    });
+  }
+
+  async ensureRemoteConnection() {
+    if (!this.allowRemoteBridge || !this.socketDir) return null;
+    if (this.remoteConn && !this.remoteConn.socket.destroyed) {
+      return this.remoteConn;
+    }
+    if (this._connectRemotePromise) {
+      return this._connectRemotePromise;
+    }
+    this._connectRemotePromise = (async () => {
+      try {
+        const candidates = listCandidateBridgeSockets(this.socketDir, this.bridgeSockPath);
+        if (candidates.length === 0) return null;
+
+        let chosen = null;
+        for (const cand of candidates) {
+          const probed = await this.probeRemoteSocket(cand.path);
+          if (!probed) continue;
+          if (!chosen) {
+            chosen = probed;
+            if (probed.info.helperRunning) break;
+          } else if (probed.info.helperRunning && !chosen.info.helperRunning) {
+            try {
+              chosen.rl.close();
+              chosen.sock.destroy();
+            } catch {}
+            chosen = probed;
+            break;
+          } else {
+            try {
+              probed.rl.close();
+              probed.sock.destroy();
+            } catch {}
+          }
+        }
+        if (!chosen) return null;
+
+        const conn = {
+          socket: chosen.sock,
+          rl: chosen.rl,
+          sockPath: chosen.sockPath,
+          peerPid: chosen.info.pid,
+          pending: new Map(),
+          nextId: 1,
+        };
+
+        chosen.rl.on("line", (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let msg;
+          try {
+            msg = JSON.parse(trimmed);
+          } catch {
+            return;
+          }
+          const id = msg?.id;
+          if (id == null) return;
+          const entry = conn.pending.get(id);
+          if (!entry) return;
+          conn.pending.delete(id);
+          clearTimeout(entry.timer);
+          if (msg.ok) {
+            entry.resolve(msg.result);
+          } else {
+            entry.reject(new Error(msg.error || "MacCUAHelper remote bridge request failed"));
+          }
+        });
+
+        const onDrop = (err) => {
+          if (this.remoteConn === conn) {
+            this.remoteConn = null;
+          }
+          try {
+            conn.rl.close();
+          } catch {}
+          const dropErr =
+            err instanceof Error
+              ? err
+              : new Error("MacCUAHelper shared bridge connection closed");
+          for (const [, p] of conn.pending) {
+            clearTimeout(p.timer);
+            p.reject(dropErr);
+          }
+          conn.pending.clear();
+        };
+
+        chosen.sock.on("error", onDrop);
+        chosen.sock.on("close", () => onDrop());
+        this.remoteConn = conn;
+        return conn;
+      } finally {
+        this._connectRemotePromise = null;
+      }
+    })();
+    return this._connectRemotePromise;
+  }
+
+  requestViaRemote(conn, method, params, timeoutMs) {
+    const id = conn.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        conn.pending.delete(id);
+        reject(new Error(`MacCUAHelper '${method}' timed out after ${timeoutMs}ms (via shared bridge)`));
+      }, timeoutMs);
+      conn.pending.set(id, { resolve, reject, timer });
+      try {
+        conn.socket.write(JSON.stringify({ id, method, params, timeoutMs }) + "\n");
+      } catch (err) {
+        conn.pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
   }
 
   ensureBinary() {
     let needsBuild = !fs.existsSync(HELPER_BIN);
+    if (!needsBuild && this.isBrowserHost) {
+      // Never rebuild or mutate Mach-O metadata from a browser process tree
+      try {
+        fs.accessSync(HELPER_BIN, fs.constants.X_OK);
+        return;
+      } catch {}
+    }
+
     if (!needsBuild && fs.existsSync(HELPER_SRC)) {
       try {
         const srcMtime = fs.statSync(HELPER_SRC).mtimeMs;
@@ -106,11 +617,24 @@ export class MacBridge {
         spawnSync("xattr", ["-dr", "com.apple.quarantine", HELPER_BIN], { timeout: 3000 });
         spawnSync("codesign", ["--force", "--sign", "-", HELPER_BIN], { timeout: 5000 });
       } catch {}
+      return;
     }
 
     try {
-      fs.chmodSync(HELPER_BIN, 0o755);
-      spawnSync("xattr", ["-d", "com.apple.quarantine", HELPER_BIN], { timeout: 3000 });
+      fs.accessSync(HELPER_BIN, fs.constants.X_OK);
+    } catch {
+      try {
+        fs.chmodSync(HELPER_BIN, 0o755);
+      } catch {}
+    }
+    try {
+      const qCheck = spawnSync("xattr", ["-p", "com.apple.quarantine", HELPER_BIN], {
+        encoding: "utf8",
+        timeout: 2000,
+      });
+      if (qCheck.status === 0) {
+        spawnSync("xattr", ["-d", "com.apple.quarantine", HELPER_BIN], { timeout: 3000 });
+      }
     } catch {}
   }
 
@@ -119,7 +643,9 @@ export class MacBridge {
       return this.proc;
     }
     this.ensureBinary();
-    const { execPath, release } = acquireSpawnBinary();
+    const { execPath, isTempCopy, release } = acquireSpawnBinary({
+      allowTempCopy: !this.disableTempCopy,
+    });
     let child;
     try {
       child = spawn(execPath, [], {
@@ -130,6 +656,16 @@ export class MacBridge {
       throw err;
     }
     this.proc = child;
+    this.procIsTempCopy = Boolean(isTempCopy);
+    this.procCompletedCount = 0;
+
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+      if (stderrBuf.length > 2048) {
+        stderrBuf = stderrBuf.slice(-2048);
+      }
+    });
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
@@ -147,6 +683,9 @@ export class MacBridge {
       if (!entry) return;
       this.pending.delete(id);
       clearTimeout(entry.timer);
+      if (this.proc === child) {
+        this.procCompletedCount++;
+      }
       if (msg.ok) {
         entry.resolve(msg.result);
       } else {
@@ -154,15 +693,14 @@ export class MacBridge {
       }
     });
 
-    const onExit = (errOrCode) => {
+    const failPending = (err) => {
       release?.();
+      try {
+        rl.close();
+      } catch {}
       if (this.proc === child) {
         this.proc = null;
       }
-      const err =
-        errOrCode instanceof Error
-          ? errOrCode
-          : new Error(`MacCUAHelper exited unexpectedly (code=${errOrCode})`);
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
         p.reject(err);
@@ -170,9 +708,59 @@ export class MacBridge {
       this.pending.clear();
     };
 
-    child.on("error", onExit);
-    child.on("exit", onExit);
+    child.on("error", (err) => {
+      failPending(err instanceof Error ? err : new Error(String(err)));
+    });
+    child.on("exit", (code, signal) => {
+      const err = formatHelperExitError({
+        code,
+        signal,
+        stderr: stderrBuf,
+        isBrowserHost: this.isBrowserHost,
+      });
+      err.exitCode = code;
+      err.signal = signal;
+      err.wasTempCopy = Boolean(isTempCopy);
+      err.completedCount = this.procCompletedCount;
+      failPending(err);
+    });
     return child;
+  }
+
+  /**
+   * Execute a request directly against this process's local MacCUAHelper child
+   * (never routes to a remote socket — prevents any routing loops).
+   */
+  async requestLocal(method, params = {}, timeoutMs = 15000, { _retriedDirect = false } = {}) {
+    if (this.localRequestHandler) {
+      return this.localRequestHandler(method, params, timeoutMs);
+    }
+    const child = this.ensureProcess();
+    const id = this.nextId++;
+    try {
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`MacCUAHelper '${method}' timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        this.pending.set(id, { resolve, reject, timer });
+        try {
+          child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+        } catch (err) {
+          this.pending.delete(id);
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    } catch (err) {
+      // Self-heal: if an ephemeral copied binary was killed by Gatekeeper/SIGKILL before
+      // answering any request, disable temp copying and retry once using HELPER_BIN directly.
+      if (!_retriedDirect && err?.wasTempCopy && err?.completedCount === 0 && err?.signal === "SIGKILL") {
+        this.disableTempCopy = true;
+        return this.requestLocal(method, params, timeoutMs, { _retriedDirect: true });
+      }
+      throw err;
+    }
   }
 
   /**
@@ -180,23 +768,23 @@ export class MacBridge {
    * @param {Record<string, any>} [params]
    * @param {number} [timeoutMs]
    */
-  request(method, params = {}, timeoutMs = 15000) {
-    const child = this.ensureProcess();
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`MacCUAHelper '${method}' timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      try {
-        child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
-      } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(err);
+  async request(method, params = {}, timeoutMs = 15000) {
+    // If we already own a healthy local helper (or injected mock handler), stay local
+    if (this.localRequestHandler || (this.proc && !this.proc.killed && this.proc.exitCode === null)) {
+      return this.requestLocal(method, params, timeoutMs);
+    }
+
+    // Prefer routing through a live trusted non-browser MacBridge peer (e.g. Antigravity Desktop)
+    // to avoid Gatekeeper SIGKILL in browser-descended processes, avoid replayd XPC collisions,
+    // and inherit Antigravity.app's Accessibility & Screen Recording permissions seamlessly.
+    if (this.allowRemoteBridge) {
+      const conn = await this.ensureRemoteConnection();
+      if (conn) {
+        return this.requestViaRemote(conn, method, params, timeoutMs);
       }
-    });
+    }
+
+    return this.requestLocal(method, params, timeoutMs);
   }
 
   async checkPermissions() {
@@ -426,6 +1014,43 @@ export class MacBridge {
     if (this.proc && !this.proc.killed) {
       this.proc.kill("SIGTERM");
       this.proc = null;
+    }
+    if (this.remoteConn) {
+      const conn = this.remoteConn;
+      this.remoteConn = null;
+      try {
+        conn.rl.close();
+      } catch {}
+      try {
+        conn.socket.destroy();
+      } catch {}
+      for (const [, p] of conn.pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error("MacBridge closed"));
+      }
+      conn.pending.clear();
+    }
+    for (const clientSock of this.bridgeServerClients) {
+      try {
+        clientSock.destroy();
+      } catch {}
+    }
+    this.bridgeServerClients.clear();
+    if (this.bridgeServer) {
+      try {
+        this.bridgeServer.close();
+      } catch {}
+      this.bridgeServer = null;
+    }
+    if (this._bridgeCleanupFn) {
+      process.removeListener("exit", this._bridgeCleanupFn);
+      this._bridgeCleanupFn = null;
+    }
+    if (this.bridgeSockPath) {
+      try {
+        fs.unlinkSync(this.bridgeSockPath);
+      } catch {}
+      this.bridgeSockPath = null;
     }
   }
 }

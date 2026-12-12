@@ -242,12 +242,20 @@ export function createComputerUseServer({
   input = process.stdin,
   output = process.stdout,
   macBridge: customMacBridge = null,
+  enableMacBridgeServer = false,
+  macBridgeSocketDir = undefined,
   browserManager: customBrowserManager = null,
   jxaRunner = null,
   extensionSockDir = null,
 } = {}) {
   const diffTracker = new AXDiffTracker();
-  const macBridge = customMacBridge ?? new MacBridge({ diffTracker });
+  const macBridge =
+    customMacBridge ??
+    new MacBridge({
+      diffTracker,
+      enableBridgeServer: enableMacBridgeServer,
+      ...(macBridgeSocketDir !== undefined ? { socketDir: macBridgeSocketDir } : {}),
+    });
   const browserManager =
     customBrowserManager ??
     new BrowserManager({ diffTracker, macBridge, jxaRunner, extensionSockDir });
@@ -1382,27 +1390,33 @@ export function createComputerUseServer({
         },
       },
       handler: async (args) => {
+        let macError = null;
+        const captureMacErr = (err) => {
+          if (!macError) macError = err?.message || String(err);
+          return null;
+        };
         const [perms, apps, windows, browsers, macCursors, browserCursors] = await Promise.all([
-          macBridge.checkPermissions(),
-          macBridge.listApps({ runningOnly: !args?.include_all_apps }),
-          macBridge.listWindows({ includeMinimized: true }),
+          macBridge.checkPermissions().catch(captureMacErr),
+          macBridge.listApps({ runningOnly: !args?.include_all_apps }).catch(captureMacErr),
+          macBridge.listWindows({ includeMinimized: true }).catch(captureMacErr),
           browserManager.listBrowsersWithTabs(),
           macBridge.cursorControl({ action: "get_state" }).catch(() => ({ cursors: [] })),
           browserManager.getCursorStates().catch(() => ({ cursors: [] })),
         ]);
         return {
           permissions: {
-            accessibility: perms.axTrusted,
-            screenCapture: perms.screenCaptureAccess,
+            accessibility: Boolean(perms?.axTrusted),
+            screenCapture: Boolean(perms?.screenCaptureAccess),
           },
-          displays: perms.displays,
-          apps,
-          windows,
+          displays: perms?.displays ?? [],
+          apps: apps ?? [],
+          windows: windows ?? [],
           browsers,
           cursors: {
-            mac: macCursors.cursors ?? [],
-            browser: browserCursors.cursors ?? [],
+            mac: macCursors?.cursors ?? [],
+            browser: browserCursors?.cursors ?? [],
           },
+          ...(macError ? { macError } : {}),
         };
       },
     },
@@ -2452,7 +2466,7 @@ const isMain = (() => {
 
 if (isMain) {
   registerProcessErrorHandlers(process.stderr);
-  const { mcp } = createComputerUseServer();
+  const { mcp } = createComputerUseServer({ enableMacBridgeServer: true });
   const cleanExit = () => {
     void mcp.shutdown().finally(() => process.exit(0));
   };

@@ -29,7 +29,8 @@ import {
   buildGetAnnotationStateExpr,
 } from "../src/browser-ax.mjs";
 import { formatCdpExceptionDetails, parseFrameTargetRef } from "../src/cdp-client.mjs";
-import { registerProcessErrorHandlers } from "../src/server.mjs";
+import { registerProcessErrorHandlers, createComputerUseServer } from "../src/server.mjs";
+import { MacBridge, isBrowserSpawnedProcess, formatHelperExitError } from "../src/mac-bridge.mjs";
 import {
   checkBrowserUrlSafety,
   checkUploadPathSafety,
@@ -3501,4 +3502,130 @@ test("v11 Phase 2 Dual-World Parity: extension/background.js Ephemeral Spatial E
     assert.equal(env.doc.getElementById("__ag-annotation-host"), null, "Final tour step input action must cleanly dissolve host");
     assert.ok(env.runtimeMessages.some((m) => m.type === "page:annotationsChanged" && m.count === 0));
   }
+});
+
+test("MacBridge Shared Unix Socket Multiplexer, Browser-Host Gatekeeper Guard & get_state Graceful Fallback", async () => {
+  // 1. Browser-spawned process detection
+  assert.equal(
+    isBrowserSpawnedProcess(
+      { __CFBundleIdentifier: "com.brave.Browser", XPC_SERVICE_NAME: "application.com.brave.Browser.123" },
+      { skipCache: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isBrowserSpawnedProcess({ __CFBundleIdentifier: "com.google.Chrome" }, { skipCache: true }),
+    true,
+  );
+  assert.equal(
+    isBrowserSpawnedProcess(
+      { __CFBundleIdentifier: "com.google.antigravity", XPC_SERVICE_NAME: "application.com.google.antigravity.1" },
+      { skipCache: true },
+    ),
+    false,
+  );
+
+  // 2. Actionable signal/stderr error formatting (never cryptic code=null)
+  const gkErr = formatHelperExitError({ code: null, signal: "SIGKILL", isBrowserHost: true });
+  assert.match(gkErr.message, /Gatekeeper/i);
+  assert.match(gkErr.message, /SIGKILL/);
+  assert.match(gkErr.message, /Antigravity Desktop/);
+  const sigErr = formatHelperExitError({ code: null, signal: "SIGABRT", stderr: "fatal trap", isBrowserHost: false });
+  assert.match(sigErr.message, /signal=SIGABRT/);
+  assert.match(sigErr.message, /fatal trap/);
+  const codeErr = formatHelperExitError({ code: 1, signal: null, stderr: "", isBrowserHost: false });
+  assert.match(codeErr.message, /code=1/);
+
+  // 3. Shared Unix socket multiplexer: browser-descended MacBridge routes through trusted desktop host
+  const tmpSockDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-mac-bridge-test-"));
+  const seenCalls = [];
+  const serverBridge = new MacBridge({
+    diffTracker: new AXDiffTracker(),
+    socketDir: tmpSockDir,
+    enableBridgeServer: true,
+    allowRemoteBridge: false,
+    isBrowserHost: false,
+    localRequestHandler: async (method, params) => {
+      seenCalls.push({ method, params });
+      if (method === "check_permissions") {
+        return { axTrusted: true, screenCaptureAccess: true, displays: [{ index: 0, name: "Built-in" }] };
+      }
+      if (method === "list_apps") {
+        return { apps: [{ displayName: "Antigravity", bundleId: "com.google.antigravity", isRunning: true }] };
+      }
+      if (method === "list_windows") {
+        return { windows: [{ id: 101, appName: "Antigravity", title: "Workspace" }] };
+      }
+      return { ok: true, method };
+    },
+  });
+
+  // Browser-host MacBridge must NOT bind a bridge server socket even if enableBridgeServer=true
+  const clientBridge = new MacBridge({
+    diffTracker: new AXDiffTracker(),
+    socketDir: tmpSockDir,
+    enableBridgeServer: true,
+    allowRemoteBridge: true,
+    isBrowserHost: true,
+  });
+
+  try {
+    const sockPath = await serverBridge.bridgeReadyPromise;
+    assert.ok(sockPath && fs.existsSync(sockPath), "Trusted non-browser MacBridge must bind Unix socket");
+    assert.equal(clientBridge.bridgeServer, null, "Browser-host MacBridge must never expose a bridge server socket");
+    assert.equal(clientBridge.disableTempCopy, true, "Browser-host MacBridge must disable temp Mach-O copying");
+
+    // Concurrent requests coalesce onto ONE Unix socket connection cleanly
+    const [perms, apps, wins] = await Promise.all([
+      clientBridge.checkPermissions(),
+      clientBridge.listApps({ runningOnly: true }),
+      clientBridge.listWindows({ includeMinimized: true }),
+    ]);
+    assert.equal(perms.axTrusted, true);
+    assert.equal(apps.length, 1);
+    assert.equal(apps[0].displayName, "Antigravity");
+    assert.equal(wins.length, 1);
+    assert.equal(wins[0].id, 101);
+    assert.equal(seenCalls.length, 3, "All 3 concurrent client requests must multiplex over serverBridge");
+    assert.ok(clientBridge.remoteConn, "Client must keep persistent remote socket open");
+
+    // Closing serverBridge unlinks socket cleanly
+    serverBridge.close();
+    assert.equal(fs.existsSync(sockPath), false, "Closing serverBridge must unlink its Unix socket");
+  } finally {
+    clientBridge.close();
+    serverBridge.close();
+    fs.rmSync(tmpSockDir, { recursive: true, force: true });
+  }
+
+  // 4. get_state degrades gracefully when MacBridge fails (still returns browsers + macError)
+  const failingMacBridge = {
+    checkPermissions: async () => {
+      throw formatHelperExitError({ code: null, signal: "SIGKILL", isBrowserHost: true });
+    },
+    listApps: async () => {
+      throw formatHelperExitError({ code: null, signal: "SIGKILL", isBrowserHost: true });
+    },
+    listWindows: async () => {
+      throw formatHelperExitError({ code: null, signal: "SIGKILL", isBrowserHost: true });
+    },
+    cursorControl: async () => ({ cursors: [] }),
+    close: () => {},
+  };
+  const mockBrowserManager = {
+    listBrowsersWithTabs: async () => [{ id: "ext-brave", name: "Brave", tabs: [{ id: "tab-1", url: "https://example.com" }] }],
+    getCursorStates: async () => ({ cursors: [] }),
+    closeAll: () => {},
+  };
+  const { mcp } = createComputerUseServer({
+    input: new PassThrough(),
+    output: new PassThrough(),
+    macBridge: failingMacBridge,
+    browserManager: mockBrowserManager,
+  });
+  const getStateTool = mcp.toolMap.get("get_state");
+  assert.ok(getStateTool, "get_state tool must be registered");
+  const stateRes = await getStateTool.handler({});
+  assert.equal(stateRes.browsers.length, 1, "get_state must still return browser tabs when MacBridge fails");
+  assert.match(stateRes.macError, /Gatekeeper.*SIGKILL/i, "get_state must surface actionable macError");
 });
