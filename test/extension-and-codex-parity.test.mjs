@@ -10,6 +10,7 @@ import vm from "node:vm";
 
 import {
   BUILD_AX_SNAPSHOT_EXPR,
+  buildAnnotatePageExpr,
   buildPrepareBrowserCursorForScreenshotExpr,
   buildSetActiveTabIndicatorExpr,
 } from "../src/browser-ax.mjs";
@@ -11593,6 +11594,60 @@ rl.on("line", (line) => {
   assert.equal(loadRes.session.messages[3].text, "Continued seamlessly!");
 
   spPort.disconnect();
+});
+
+test("Native Messaging Host Backpressure Regression: >200 KiB browser_annotate sendCdp Round-Trips Cleanly Without False 'stdout closed'", async () => {
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-nh-large-frame-"));
+  let receivedExprBytes = 0;
+  const env = launchNativeHostWithRealExtension({
+    sockDir,
+    brand: "brave",
+    initialTabs: [
+      { id: 77, windowId: 1, active: true, title: "Google Docs", url: "https://docs.google.com/document/d/demo/edit" },
+    ],
+    onDebuggerCommand: (tabId, method, params) => {
+      if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+        receivedExprBytes = Buffer.byteLength(params.expression, "utf8");
+        return { result: { type: "object", value: { ok: true, count: 2, ids: ["box-1", "arrow-1"], activeTour: null, warnings: [] } } };
+      }
+      return {};
+    },
+  });
+
+  try {
+    const sockPath = await env.waitForSocket();
+    const client = new ExtensionSocketClient(sockPath);
+    await client.connect();
+
+    const largeExpr = buildAnnotatePageExpr({
+      clear_existing: true,
+      dismiss_on: "manual",
+      items: [
+        { action: "box", badge: "1", color: "emerald", label: "Branch Gate", detail: "Reads threshold", region: { x: 325, y: 252, width: 760, height: 172 } },
+        { action: "arrow", color: "emerald", from: { x: 1085, y: 385 }, to: { x: 1090, y: 495 }, label: "if rmse < threshold" },
+      ],
+    });
+    assert.ok(Buffer.byteLength(largeExpr, "utf8") > 128 * 1024, "buildAnnotatePageExpr must exceed Node 16 KiB pipe highWaterMark");
+
+    // Previously this immediately failed with: Extension Native Messaging stdout closed
+    const res = await client.request("sendCdp", {
+      tabId: 77,
+      method: "Runtime.evaluate",
+      params: {
+        expression: largeExpr,
+        returnByValue: true,
+        awaitPromise: true,
+      },
+    });
+    assert.equal(res?.result?.value?.ok, true, "Large >200 KiB sendCdp frame must succeed without false stdout-closed error");
+    assert.equal(res?.result?.value?.count, 2);
+    assert.ok(receivedExprBytes > 128 * 1024, `Mock debugger must receive full >128 KiB expression (got ${receivedExprBytes})`);
+
+    client.close();
+  } finally {
+    await env.close();
+    fs.rmSync(sockDir, { recursive: true, force: true });
+  }
 });
 
 

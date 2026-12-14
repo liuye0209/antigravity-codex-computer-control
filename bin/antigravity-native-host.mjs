@@ -339,10 +339,22 @@ let cachedBridgeHello = null;
 let lastDesktopActivityNotifyTs = 0;
 
 function writeToExtension(obj) {
-  if (shuttingDown) return false;
+  if (
+    shuttingDown ||
+    !process.stdout ||
+    process.stdout.destroyed ||
+    process.stdout.writableEnded ||
+    !process.stdout.writable
+  ) {
+    return false;
+  }
   try {
     const frame = encodeFrame(obj);
-    return process.stdout.write(frame);
+    // Node's Writable.write() returns `false` on backpressure (>16 KiB highWaterMark),
+    // NOT on a closed stream. Large payloads (e.g. ~205 KiB browser_annotate expressions)
+    // are queued and flushed cleanly; only treat destroyed/ended streams or exceptions as failure.
+    process.stdout.write(frame);
+    return true;
   } catch {
     return false;
   }
@@ -368,7 +380,7 @@ function notifyDesktopBridgeStatus(lastMethod = null) {
 }
 
 function writeToClient(sock, obj) {
-  if (!sock || sock.destroyed) return false;
+  if (!sock || sock.destroyed || sock.writableEnded || !sock.writable) return false;
   try {
     sock.write(encodeFrame(obj));
     return true;
