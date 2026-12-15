@@ -3629,3 +3629,108 @@ test("MacBridge Shared Unix Socket Multiplexer, Browser-Host Gatekeeper Guard & 
   assert.equal(stateRes.browsers.length, 1, "get_state must still return browser tabs when MacBridge fails");
   assert.match(stateRes.macError, /Gatekeeper.*SIGKILL/i, "get_state must surface actionable macError");
 });
+
+test("CUAReplRuntime wrapMacAppHandle: typeText, pressKey, and paste support optional elementIndex without misparsing numeric strings", async () => {
+  const recordedActions = [];
+  const mockMacBridge = {
+    async getWindowState(params) {
+      return {
+        windowId: 42,
+        app: params.app || "Notes",
+        appName: params.app || "Notes",
+        stateText: "Window #42 [Notes]\n[5] AXTextArea",
+      };
+    },
+    async performAction(params) {
+      recordedActions.push(params);
+      return { ok: true, windowId: params.windowId };
+    },
+  };
+
+  const repl = new CUAReplRuntime({
+    macBridge: mockMacBridge,
+    browserManager: {},
+    diffTracker: new AXDiffTracker(),
+  });
+
+  await repl.execute(`
+    const app = await cua.getApp("Notes", { emit: false });
+
+    // typeText: positional elementIndex, options, numeric strings, options.elementIndex, precedence, null el, edge cases
+    await app.typeText(5, "hi");
+    await app.typeText(5, "hi", { showCursor: false, badge: "Note" });
+    await app.typeText("hi");
+    await app.typeText("12345");
+    await app.typeText("12345", { showCursor: false });
+    await app.typeText("hi", { elementIndex: 7, badge: "Opt" });
+    await app.typeText(5, "hi", { elementIndex: 9, showCursor: false });
+    await app.typeText(null, "hi", { showCursor: false });
+    await app.typeText(12345);
+    await app.typeText(12345, { showCursor: false });
+    await app.typeText("hi", { elementIndex: undefined });
+    await app.typeText("hi", { elementIndex: Number.NaN });
+
+    // pressKey: positional elementIndex, durationMs/options, numeric string keys, options.elementIndex, null el
+    await app.pressKey(5, "Return");
+    await app.pressKey(5, "cmd+l", { durationMs: 80, showCursor: false, badge: "Focus" });
+    await app.pressKey("1");
+    await app.pressKey("1", { durationMs: 50 });
+    await app.pressKey("Return", { durationMs: 120, showCursor: false });
+    await app.pressKey("Return", { elementIndex: 6, durationMs: 40 });
+    await app.pressKey(null, "Escape", { durationMs: 30 });
+
+    // paste: positional elementIndex, format preservation, numeric string text, options.elementIndex, precedence
+    await app.paste(5, "hello", { format: "md", badge: "MD" });
+    await app.paste(5, "hello");
+    await app.paste("12345", { format: "md" });
+    await app.paste("12345");
+    await app.paste("hello", { elementIndex: 8, format: "md", showCursor: false });
+    await app.paste(5, "hello", { elementIndex: 9, format: "md" });
+  `);
+
+  assert.equal(recordedActions.length, 25);
+
+  const expected = [
+    // typeText (0..11)
+    { windowId: 42, app: "Notes", action: "type_text", elementIndex: 5, text: "hi" },
+    { windowId: 42, app: "Notes", action: "type_text", elementIndex: 5, text: "hi", showCursor: false, badge: "Note" },
+    { windowId: 42, app: "Notes", action: "type_text", text: "hi" },
+    { windowId: 42, app: "Notes", action: "type_text", text: "12345" },
+    { windowId: 42, app: "Notes", action: "type_text", text: "12345", showCursor: false },
+    { windowId: 42, app: "Notes", action: "type_text", elementIndex: 7, text: "hi", badge: "Opt" },
+    { windowId: 42, app: "Notes", action: "type_text", elementIndex: 5, text: "hi", showCursor: false },
+    { windowId: 42, app: "Notes", action: "type_text", text: "hi", showCursor: false },
+    { windowId: 42, app: "Notes", action: "type_text", text: "12345" },
+    { windowId: 42, app: "Notes", action: "type_text", text: "12345", showCursor: false },
+    { windowId: 42, app: "Notes", action: "type_text", text: "hi" },
+    { windowId: 42, app: "Notes", action: "type_text", text: "hi" },
+
+    // pressKey (12..18)
+    { windowId: 42, app: "Notes", action: "press_key", elementIndex: 5, key: "Return" },
+    { windowId: 42, app: "Notes", action: "press_key", elementIndex: 5, key: "cmd+l", durationMs: 80, showCursor: false, badge: "Focus" },
+    { windowId: 42, app: "Notes", action: "press_key", key: "1" },
+    { windowId: 42, app: "Notes", action: "press_key", key: "1", durationMs: 50 },
+    { windowId: 42, app: "Notes", action: "press_key", key: "Return", durationMs: 120, showCursor: false },
+    { windowId: 42, app: "Notes", action: "press_key", elementIndex: 6, key: "Return", durationMs: 40 },
+    { windowId: 42, app: "Notes", action: "press_key", key: "Escape", durationMs: 30 },
+
+    // paste (19..24)
+    { windowId: 42, app: "Notes", action: "paste", elementIndex: 5, text: "hello", format: "md", badge: "MD" },
+    { windowId: 42, app: "Notes", action: "paste", elementIndex: 5, text: "hello", format: "text" },
+    { windowId: 42, app: "Notes", action: "paste", text: "12345", format: "md" },
+    { windowId: 42, app: "Notes", action: "paste", text: "12345", format: "text" },
+    { windowId: 42, app: "Notes", action: "paste", elementIndex: 8, text: "hello", format: "md", showCursor: false },
+    { windowId: 42, app: "Notes", action: "paste", elementIndex: 5, text: "hello", format: "md" },
+  ];
+
+  for (let i = 0; i < expected.length; i++) {
+    assert.deepEqual(recordedActions[i], expected[i], `Action #${i} payload mismatch`);
+    if (!("elementIndex" in expected[i])) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(recordedActions[i], "elementIndex"),
+        false,
+        `Action #${i} must not include elementIndex key when omitted`,
+      );
+    }
+  }
+});

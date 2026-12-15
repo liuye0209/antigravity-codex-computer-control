@@ -23,6 +23,25 @@ function normalizeReplElementTarget(raw) {
   return s;
 }
 
+function parseMacElementIndex(raw) {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : undefined;
+}
+
+function resolveMacInputArgs(arg0, arg1, arg2) {
+  const positionalEl = parseMacElementIndex(arg0);
+  const hasPositionalEl =
+    (positionalEl !== undefined || arg0 === null || arg0 === undefined) &&
+    arg1 !== undefined &&
+    arg1 !== null &&
+    typeof arg1 !== "object";
+  const value = hasPositionalEl ? arg1 : arg0;
+  const rawOptions = hasPositionalEl ? arg2 : arg1;
+  const options = rawOptions && typeof rawOptions === "object" ? rawOptions : {};
+  const optionEl = parseMacElementIndex(options.elementIndex ?? options.element_index);
+  const elementIndex = (hasPositionalEl ? positionalEl : undefined) ?? optionEl;
+  return { elementIndex, value, options };
+}
+
 function normalizeReplAnnotateEndpoint(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const out = { ...raw };
@@ -823,11 +842,17 @@ export class CUAReplRuntime {
         });
       },
 
-      async paste(text, options = {}) {
+      async paste(targetOrText, textOrOptions, maybeOptions) {
+        const { elementIndex, value: text, options } = resolveMacInputArgs(
+          targetOrText,
+          textOrOptions,
+          maybeOptions,
+        );
         await self.macBridge.performAction({
           windowId,
           app: appId,
           action: "paste",
+          ...(elementIndex !== undefined ? { elementIndex } : {}),
           text: String(text),
           format: options.format ?? "text",
           ...(options.showCursor != null ? { showCursor: Boolean(options.showCursor) } : {}),
@@ -835,11 +860,17 @@ export class CUAReplRuntime {
         });
       },
 
-      async pressKey(key, options = {}) {
+      async pressKey(targetOrKey, keyOrOptions, maybeOptions) {
+        const { elementIndex, value: key, options } = resolveMacInputArgs(
+          targetOrKey,
+          keyOrOptions,
+          maybeOptions,
+        );
         await self.macBridge.performAction({
           windowId,
           app: appId,
           action: "press_key",
+          ...(elementIndex !== undefined ? { elementIndex } : {}),
           key: String(key),
           ...(options.durationMs != null ? { durationMs: options.durationMs } : {}),
           ...(options.showCursor != null ? { showCursor: Boolean(options.showCursor) } : {}),
@@ -847,11 +878,17 @@ export class CUAReplRuntime {
         });
       },
 
-      async typeText(text, options = {}) {
+      async typeText(targetOrText, textOrOptions, maybeOptions) {
+        const { elementIndex, value: text, options } = resolveMacInputArgs(
+          targetOrText,
+          textOrOptions,
+          maybeOptions,
+        );
         await self.macBridge.performAction({
           windowId,
           app: appId,
           action: "type_text",
+          ...(elementIndex !== undefined ? { elementIndex } : {}),
           text: String(text),
           ...(options.showCursor != null ? { showCursor: Boolean(options.showCursor) } : {}),
           ...(options.badge != null ? { badge: String(options.badge) } : {}),
